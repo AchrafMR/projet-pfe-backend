@@ -1,0 +1,536 @@
+// Schéma Prisma — Plateforme PFE & Stage
+// Logique métier complète : docs/logique-metier.md
+// État : Phases 1 (authentification), 2 (administration), 3 (soumission), 4 (validation),
+// 5 (gestion documentaire), 6 (modules IA revue de code / analyse de rapport),
+// 8 (communication temps réel), 9 (tableaux de bord & avancement), 10 (soutenances et notes),
+// 11 (réunions), 12 (import Excel) et 13 (compléments : PDF, calendrier, archives, rappels)
+// — Phase 14 restante (7 retirée du périmètre)
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Les trois rôles de la plateforme. Fixe : jamais modifiable après création.
+enum Role {
+  etudiant
+  encadrant
+  administration
+}
+
+/// Compte utilisateur. Créé uniquement par l'administration (pas d'auto-inscription).
+model User {
+  id                    String    @id @default(uuid())
+  email                 String    @unique
+  motDePasse            String
+  nomComplet            String
+  role                  Role
+  photoProfilUrl        String?
+  estActif              Boolean   @default(true)
+  /// Force le changement de mot de passe à la première connexion.
+  doitChangerMotDePasse Boolean   @default(true)
+  /// Compteur anti brute-force, remis à zéro à chaque connexion réussie.
+  tentativesEchouees    Int       @default(0)
+  /// Fin du verrouillage temporaire ; null si le compte n'est pas verrouillé.
+  verrouilleJusqua      DateTime?
+  dateCreation          DateTime  @default(now())
+  dateMiseAJour         DateTime  @updatedAt
+
+  tokensRafraichissement TokenRafraichissement[]
+  tokensReinitialisation TokenReinitialisation[]
+
+  /// Inscriptions en classe (étudiants uniquement).
+  inscriptions           Inscription[]
+  /// Affectations où cet utilisateur est l'étudiant encadré.
+  affectationsEtudiant   Affectation[] @relation("AffectationEtudiant")
+  /// Affectations où cet utilisateur est l'encadrant.
+  affectationsEncadrant  Affectation[] @relation("AffectationEncadrant")
+  /// Entrées du journal d'audit produites par cet utilisateur.
+  actionsAudit           JournalAudit[]
+  /// Projets dont cet utilisateur est l'étudiant porteur.
+  projetsEtudiant        Projet[]       @relation("ProjetEtudiant")
+  /// Projets dont cet utilisateur est l'encadrant.
+  projetsEncadrant       Projet[]       @relation("ProjetEncadrant")
+  /// Messages envoyés / reçus (messagerie contextualisée par projet).
+  messagesEnvoyes        Message[]      @relation("MessageExpediteur")
+  messagesRecus          Message[]      @relation("MessageDestinataire")
+  /// Notifications in-app de cet utilisateur.
+  notifications          Notification[]
+  /// Réunions planifiées par cet utilisateur.
+  reunionsCreees         Reunion[]      @relation("ReunionAuteur")
+  /// Imports Excel effectués (administration).
+  importsEffectues       ImportHistorique[]
+  /// Analyses IA (Phase 6) déclenchées par cet encadrant.
+  revuesCodeDeclenchees      RevueCode[]      @relation("RevueCodeAuteur")
+  analysesRapportDeclenchees AnalyseRapport[] @relation("AnalyseRapportAuteur")
+  /// Soutenances où cet enseignant siège au jury (Phase 10).
+  soutenancesJury            MembreJury[]
+
+  @@index([role, estActif])
+  @@map("users")
+}
+
+/// Refresh tokens, stockés hashés pour permettre la révocation.
+model TokenRafraichissement {
+  id             String    @id @default(uuid())
+  utilisateurId  String
+  tokenHash      String    @unique
+  dateExpiration DateTime
+  dateRevocation DateTime?
+  dateCreation   DateTime  @default(now())
+
+  utilisateur User @relation(fields: [utilisateurId], references: [id], onDelete: Cascade)
+
+  @@index([utilisateurId])
+  @@map("tokens_rafraichissement")
+}
+
+/// Tokens de réinitialisation de mot de passe. Usage unique, durée limitée.
+model TokenReinitialisation {
+  id              String    @id @default(uuid())
+  utilisateurId   String
+  tokenHash       String    @unique
+  dateExpiration  DateTime
+  /// Non null = token déjà consommé.
+  dateUtilisation DateTime?
+  dateCreation    DateTime  @default(now())
+
+  utilisateur User @relation(fields: [utilisateurId], references: [id], onDelete: Cascade)
+
+  @@index([utilisateurId])
+  @@map("tokens_reinitialisation")
+}
+
+/// Filière d'études (ex. « Génie Logiciel »). Archivée, jamais supprimée.
+model Filiere {
+  id           String   @id @default(uuid())
+  nom          String   @unique
+  description  String?
+  estActive    Boolean  @default(true)
+  dateCreation DateTime @default(now())
+
+  classes Classe[]
+
+  @@map("filieres")
+}
+
+/// Classe rattachée à une filière et une année académique (ex. « GL3-A 2025-2026 »).
+model Classe {
+  id              String   @id @default(uuid())
+  filiereId       String
+  nom             String
+  anneeAcademique String
+  estActive       Boolean  @default(true)
+  dateCreation    DateTime @default(now())
+
+  filiere      Filiere       @relation(fields: [filiereId], references: [id])
+  inscriptions Inscription[]
+
+  @@unique([filiereId, nom, anneeAcademique])
+  @@index([anneeAcademique])
+  @@map("classes")
+}
+
+/// Inscription d'un étudiant dans une classe, pour une année donnée.
+/// Une seule inscription active par étudiant — les précédentes restent en historique.
+model Inscription {
+  id              String   @id @default(uuid())
+  etudiantId      String
+  classeId        String
+  anneeAcademique String
+  estActive       Boolean  @default(true)
+  dateCreation    DateTime @default(now())
+
+  etudiant User   @relation(fields: [etudiantId], references: [id])
+  classe   Classe @relation(fields: [classeId], references: [id])
+
+  @@unique([etudiantId, anneeAcademique])
+  @@index([classeId, estActive])
+  @@map("inscriptions")
+}
+
+/// Affectation d'un étudiant à un encadrant, pour une année donnée.
+/// Une seule affectation active par étudiant ; un encadrant en a plusieurs.
+model Affectation {
+  id              String   @id @default(uuid())
+  etudiantId      String
+  encadrantId     String
+  anneeAcademique String
+  estActive       Boolean  @default(true)
+  dateCreation    DateTime @default(now())
+
+  etudiant  User @relation("AffectationEtudiant", fields: [etudiantId], references: [id])
+  encadrant User @relation("AffectationEncadrant", fields: [encadrantId], references: [id])
+
+  @@unique([etudiantId, anneeAcademique])
+  @@index([encadrantId, estActive])
+  @@map("affectations")
+}
+
+/// Trace des actions sensibles de l'administration. Écriture seule (jamais modifié).
+model JournalAudit {
+  id            String   @id @default(uuid())
+  utilisateurId String
+  /// Ex. « creation_compte », « desactivation_compte », « reaffectation ».
+  action        String
+  /// Ex. « utilisateur », « filiere », « classe », « affectation ».
+  typeCible     String
+  idCible       String
+  /// Contexte utile à la relecture (valeurs avant/après).
+  metadonnees   Json?
+  dateCreation  DateTime @default(now())
+
+  utilisateur User @relation(fields: [utilisateurId], references: [id])
+
+  @@index([utilisateurId])
+  @@index([typeCible, idCible])
+  @@index([dateCreation])
+  @@map("journal_audit")
+}
+
+/// Type de sujet.
+enum TypeProjet {
+  pfe
+  stage
+}
+
+/// Workflow humain du projet — indépendant du statut de l'analyse IA.
+enum StatutProjet {
+  soumis
+  valide
+  rejete
+}
+
+/// Statut du service IA de pré-validation. Un échec ici ne bloque jamais le workflow humain.
+enum StatutAnalyseIA {
+  en_attente
+  terminee
+  echouee
+}
+
+/// Sujet de PFE ou de stage soumis par un étudiant.
+/// Un seul projet par étudiant et par année académique (@@unique) — une
+/// resoumission après rejet met à jour ce même enregistrement, jamais un nouveau.
+model Projet {
+  id                    String          @id @default(uuid())
+  etudiantId            String
+  /// Dénormalisé depuis l'affectation active au moment de la soumission ;
+  /// propagé par affectationService lors d'une réaffectation.
+  encadrantId           String
+  anneeAcademique       String
+  titre                 String
+  description           String
+  type                  TypeProjet
+  statut                StatutProjet    @default(soumis)
+  statutAnalyseIA       StatutAnalyseIA @default(en_attente)
+  scoreFaisabiliteIA    Float?
+  feedbackFaisabiliteIA String?
+  /// Commentaire de validation ou de rejet. Conservé lors d'une resoumission
+  /// jusqu'à la prochaine décision de l'encadrant.
+  commentaireEncadrant  String?
+  dateCreation          DateTime        @default(now())
+  dateMiseAJour         DateTime        @updatedAt
+
+  etudiant  User @relation("ProjetEtudiant", fields: [etudiantId], references: [id])
+  encadrant User @relation("ProjetEncadrant", fields: [encadrantId], references: [id])
+
+  documents Document[]
+  messages  Message[]
+  reunions  Reunion[]
+  /// Une soutenance et une note au plus par projet (Phase 10).
+  soutenance Soutenance?
+  note       Note?
+
+  @@unique([etudiantId, anneeAcademique])
+  @@index([encadrantId, statut])
+  @@map("projets")
+}
+
+/// Cycle de vie d'une réunion de suivi.
+enum StatutReunion {
+  planifiee
+  terminee
+  annulee
+}
+
+/// Point de suivi en visio, lié à un projet donc à un couple étudiant–encadrant.
+/// v1 : le lien de visio est collé à la main (Zoom / Meet / Teams), aucune
+/// intégration OAuth. Jamais supprimée — une réunion annulée reste en historique.
+model Reunion {
+  id           String        @id @default(uuid())
+  projetId     String
+  creePar      String
+  titre        String
+  lienVisio    String
+  dateHeure    DateTime
+  statut       StatutReunion @default(planifiee)
+  /// Garde-fou du planificateur de rappels : garantit un envoi unique.
+  rappelEnvoye Boolean       @default(false)
+  dateCreation DateTime      @default(now())
+
+  projet  Projet @relation(fields: [projetId], references: [id])
+  auteur  User   @relation("ReunionAuteur", fields: [creePar], references: [id])
+
+  @@index([projetId, dateHeure])
+  /// Sert la requête du planificateur (réunions à rappeler).
+  @@index([statut, rappelEnvoye, dateHeure])
+  @@map("reunions")
+}
+
+/// Trace d'un import Excel de comptes ou d'affectations.
+/// Le détail des lignes en erreur est conservé pour que l'admin puisse corriger
+/// son fichier sans relancer l'import à l'aveugle.
+model ImportHistorique {
+  id            String   @id @default(uuid())
+  effectuePar   String
+  nomFichier    String
+  /// « comptes » ou « affectations » — deux modèles de fichier distincts.
+  type          String
+  nombreSucces  Int
+  nombreErreurs Int
+  /// Tableau [{ ligne, message }] des lignes rejetées.
+  detailErreurs Json?
+  dateImport    DateTime @default(now())
+
+  auteur User @relation(fields: [effectuePar], references: [id])
+
+  @@index([dateImport])
+  @@map("imports_historique")
+}
+
+/// Message 1-à-1, toujours contextualisé par un projet : c'est le projet qui
+/// définit la room temps réel et le périmètre d'accès (étudiant porteur,
+/// encadrant assigné, admin en lecture).
+model Message {
+  id             String   @id @default(uuid())
+  projetId       String
+  expediteurId   String
+  destinataireId String
+  contenu        String
+  estLu          Boolean  @default(false)
+  dateEnvoi      DateTime @default(now())
+
+  projet       Projet @relation(fields: [projetId], references: [id])
+  expediteur   User   @relation("MessageExpediteur", fields: [expediteurId], references: [id])
+  destinataire User   @relation("MessageDestinataire", fields: [destinataireId], references: [id])
+
+  @@index([projetId, dateEnvoi])
+  @@index([destinataireId, estLu])
+  @@map("messages")
+}
+
+/// Types de notifications in-app. Certains types (echeance, note_validee,
+/// reunion_*) sont réservés aux phases suivantes mais déclarés dès maintenant.
+enum TypeNotification {
+  changement_statut
+  nouveau_message
+  revue_ia_prete
+  echeance
+  note_validee
+  note_rejetee
+  soutenance_planifiee
+  reunion_planifiee
+  reunion_rappel
+  compte_cree
+}
+
+/// Notification in-app, poussée en temps réel dans la room de l'utilisateur.
+model Notification {
+  id            String           @id @default(uuid())
+  utilisateurId String
+  type          TypeNotification
+  contenu       String
+  /// Route frontend à ouvrir au clic (ex. « /etudiant/projet »).
+  lienCible     String?
+  estLue        Boolean          @default(false)
+  dateCreation  DateTime         @default(now())
+
+  utilisateur User @relation(fields: [utilisateurId], references: [id])
+
+  @@index([utilisateurId, estLue])
+  @@index([utilisateurId, dateCreation])
+  @@map("notifications")
+}
+
+/// Type de livrable déposé.
+enum TypeDocument {
+  rapport
+  code
+  presentation
+}
+
+/// Livrable déposé pour un projet validé (rapport, code, présentation).
+/// Un redépôt crée une nouvelle ligne : l'historique reste consultable, jamais
+/// écrasé. `estCourante` désigne la version de référence pour un (projet, type).
+/// Pour `code`, `urlFichier` et `urlRepoGit` sont mutuellement exclusifs — cette
+/// contrainte XOR est vérifiée en zod, dans le service, et par un CHECK SQL
+/// ajouté manuellement en migration (Prisma ne l'exprime pas nativement).
+model Document {
+  id            String       @id @default(uuid())
+  projetId      String
+  type          TypeDocument
+  /// Nom du fichier stocké sur disque (ou clé objet en cas de migration S3).
+  urlFichier    String?
+  /// Alternative à `urlFichier`, uniquement pour `type = code`.
+  urlRepoGit    String?
+  /// Nom original du fichier déposé, pour l'affichage et le téléchargement.
+  nomFichier    String?
+  version       Int          @default(1)
+  estCourante   Boolean      @default(true)
+  tailleFichier Int?
+  dateDepot     DateTime     @default(now())
+
+  projet Projet @relation(fields: [projetId], references: [id])
+
+  revuesCode       RevueCode[]
+  analysesRapport  AnalyseRapport[]
+
+  @@unique([projetId, type, version])
+  @@index([projetId, type, estCourante])
+  @@map("documents")
+}
+
+/// Statut d'un traitement IA (Phase 6). Identique en forme à `StatutAnalyseIA`
+/// mais volontairement distinct : les deux axes évoluent indépendamment.
+enum StatutIA {
+  en_attente
+  terminee
+  echouee
+}
+
+/// Revue de code générée par IA (Google Gemini) sur la version courante d'un
+/// document `code`. **Confidentiel à l'encadrant assigné et à l'administration —
+/// jamais visible par l'étudiant.** Chaque déclenchement crée une ligne :
+/// l'historique est conservé, le GET renvoie la plus récente.
+model RevueCode {
+  id                      String   @id @default(uuid())
+  documentId              String
+  declenchePar            String
+  /// Modèle effectivement retenu (principal ou fallback Flash-Lite).
+  modeleUtilise           String?
+  statut                  StatutIA @default(en_attente)
+  scoreQualite            Float?
+  /// Liste structurée des problèmes de sécurité détectés.
+  problemesSecurite       Json?
+  feedbackBonnesPratiques String?
+  messageErreur           String?
+  /// Réponse brute du LLM, pour traçabilité / débogage interne.
+  reponseBruteIA          Json?
+  dateCreation            DateTime @default(now())
+
+  document   Document @relation(fields: [documentId], references: [id])
+  auteur     User     @relation("RevueCodeAuteur", fields: [declenchePar], references: [id])
+
+  @@index([documentId, dateCreation])
+  @@map("revues_code")
+}
+
+/// Analyse de rapport générée par IA (Google Gemini) sur la version courante
+/// d'un document `rapport`. **Mêmes règles de confidentialité que `RevueCode`.**
+model AnalyseRapport {
+  id                 String   @id @default(uuid())
+  documentId         String
+  declenchePar       String
+  modeleUtilise      String?
+  statut             StatutIA @default(en_attente)
+  /// Sections attendues absentes du rapport.
+  sectionsManquantes Json?
+  scoreClarte        Float?
+  scoreGlobal        Float?
+  resumeIA           String?
+  messageErreur      String?
+  dateCreation       DateTime @default(now())
+
+  document Document @relation(fields: [documentId], references: [id])
+  auteur   User     @relation("AnalyseRapportAuteur", fields: [declenchePar], references: [id])
+
+  @@index([documentId, dateCreation])
+  @@map("analyses_rapport")
+}
+
+/// Cycle de vie d'une soutenance (Phase 10).
+enum StatutSoutenance {
+  planifiee
+  terminee
+  annulee
+}
+
+/// Soutenance planifiée par l'administration. Une seule par projet.
+/// Créée ici (pas en Phase 13) : on ne note pas une soutenance qui n'existe pas
+/// encore. Le calendrier et la détection de conflits restent en Phase 13.
+/// Jamais supprimée — une soutenance annulée reste en historique.
+model Soutenance {
+  id           String           @id @default(uuid())
+  projetId     String           @unique
+  dateHeure    DateTime
+  /// Nécessaire à la détection de conflits d'agenda (Phase 13).
+  dureeMinutes Int              @default(60)
+  salle        String?
+  statut       StatutSoutenance @default(planifiee)
+  /// Garde-fou du rappel d'échéance (Phase 13) : garantit un envoi unique.
+  rappelEnvoye Boolean          @default(false)
+  dateCreation DateTime         @default(now())
+
+  projet      Projet       @relation(fields: [projetId], references: [id])
+  membresJury MembreJury[]
+
+  @@index([dateHeure])
+  /// Sert la requête du planificateur (soutenances à rappeler).
+  @@index([statut, rappelEnvoye, dateHeure])
+  @@map("soutenances")
+}
+
+/// Membre du jury d'une soutenance. Table de jointure (pas un champ JSON) pour
+/// répondre à « à quelles soutenances participe cet enseignant ? » et détecter
+/// les conflits d'agenda du jury en Phase 13.
+model MembreJury {
+  id            String  @id @default(uuid())
+  soutenanceId  String
+  utilisateurId String
+  /// Ex. « président », « rapporteur ». Libre.
+  role          String?
+
+  soutenance  Soutenance @relation(fields: [soutenanceId], references: [id], onDelete: Cascade)
+  utilisateur User       @relation(fields: [utilisateurId], references: [id])
+
+  @@unique([soutenanceId, utilisateurId])
+  @@index([utilisateurId])
+  @@map("membres_jury")
+}
+
+/// Statut de validation d'une note (Phase 10).
+enum StatutNote {
+  proposee
+  validee
+  rejetee
+}
+
+/// Note d'un projet. L'encadrant **propose**, l'administration **valide, ajuste
+/// ou rejette**. `noteFinale` est **toujours calculée côté backend** (moyenne
+/// pondérée renormalisée), jamais reçue du client. L'étudiant ne voit la note
+/// que lorsque `statut = validee` — jamais avant. Une seule note par projet.
+model Note {
+  id                   String     @id @default(uuid())
+  projetId             String     @unique
+  /// Chaque composante /20, nullable (ex. `noteCode` absente pour un stage).
+  noteRapport          Float?
+  noteSoutenance       Float?
+  noteCode             Float?
+  /// Moyenne pondérée renormalisée, calculée backend. /20.
+  noteFinale           Float?
+  commentaireEncadrant String?
+  /// Commentaire de validation ou de correction rédigé par l'administration.
+  commentaireAdmin     String?
+  statut               StatutNote @default(proposee)
+  dateProposition      DateTime   @default(now())
+  dateValidation       DateTime?
+
+  projet Projet @relation(fields: [projetId], references: [id])
+
+  @@map("notes")
+}
